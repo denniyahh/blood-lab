@@ -6,9 +6,18 @@ for real use.
 
 ## Projects
 
-- `build-queue-model/` models jobs that share one build turn and checks, by
-  exploring every reachable state, that only one build runs at a time and that
-  a waiting job always gets its turn.
+- `build-queue-model/` models three jobs that share one or two build turns,
+  and checks its rules by exploring every reachable state:
+  - no more builds run than there are turns;
+  - the oldest waiter starts first, so a waiter is passed by two builds at most;
+  - a job killed while it runs or waits leaves something behind, and one sweep
+    cleans it up;
+  - a killed job that asks again joins at the back;
+  - a waiter always gets its turn, unless it is killed first.
+
+  Each rule has a control test that switches it off and expects a failure.
+  Not modelled yet: waiting for free memory, giving up the wait after a time
+  limit, and a waiter that has stalled without being killed.
 
 ## Running
 
