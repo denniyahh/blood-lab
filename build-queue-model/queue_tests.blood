@@ -1,0 +1,107 @@
+namespace queue
+
+// Three jobs share one build turn. Each job is idle, waiting, running or killed while running.
+@derive(Eq, Ord, Hash, Copy)
+pub enum Job { Idle, Wait, Run, Dead }
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct Q { a: Job, b: Job, c: Job, next: u8 }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Act { Ask(u8), Start(u8), Finish(u8), Kill(u8), Reap(u8) }
+
+@derive(Copy)
+pub struct Turns { reap: bool, guard: bool }
+
+pub fn job(q: Q, i: u8) -> Job { if i == 0 { q.a } else if i == 1 { q.b } else { q.c } }
+pub fn with_job(q: Q, i: u8, j: Job) -> Q {
+    if i == 0 { Q { a: j, b: q.b, c: q.c, next: q.next } }
+    else if i == 1 { Q { a: q.a, b: j, c: q.c, next: q.next } }
+    else { Q { a: q.a, b: q.b, c: j, next: q.next } }
+}
+pub fn busy(q: Q) -> u8 {
+    let n: u8 = 0
+    for i in 0..3u8 { if job(q, i) == Job.Run || job(q, i) == Job.Dead { n += 1 } }
+    n
+}
+/// Round robin: the first waiter at or after `next`.
+pub fn turn(q: Q) -> u8 {
+    for k in 0..3u8 { let i = (q.next + k) % 3; if job(q, i) == Job.Wait { return i } }
+    9
+}
+
+impl verify.Named<Act> for Turns {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a { .Ask(_) => "ask", .Start(_) => "start", .Finish(_) => "finish", .Kill(_) => "kill", .Reap(_) => "reap" }
+    }
+}
+
+impl verify.Model<Q, Act> for Turns {
+    fn init(_m: Self, mut out: Vec<Q>) { out.push(Q { a: .Idle, b: .Idle, c: .Idle, next: 0 }) }
+    fn actions(m: Self, q: Q, mut out: Vec<Act>) {
+        for i in 0..3u8 {
+            match job(q, i) {
+                .Idle => out.push(Act.Ask(i))
+                .Wait => if turn(q) == i && (busy(q) == 0 || !m.guard) { out.push(Act.Start(i)) }
+                .Run => { out.push(Act.Finish(i)); out.push(Act.Kill(i)) }
+                .Dead => if m.reap { out.push(Act.Reap(i)) }
+            }
+        }
+    }
+    fn step(_m: Self, q: Q, a: Act) -> Option<Q> {
+        match a {
+            .Ask(i) => .Some(with_job(q, i, .Wait))
+            .Start(i) => {
+                let r = with_job(q, i, .Run)
+                .Some(Q { a: r.a, b: r.b, c: r.c, next: (i + 1) % 3 })
+            }
+            .Finish(i) => .Some(with_job(q, i, .Idle))
+            .Kill(i) => .Some(with_job(q, i, .Dead))
+            .Reap(i) => .Some(with_job(q, i, .Idle))
+        }
+    }
+    fn check(_m: Self, q: Q, mut broken: Vec<verify.FailureId>) {
+        if busy(q) > 1 { broken.push(verify.FailureId.invariant("turn", verify.FailureKind.Custom("two-builds"))) }
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Pred { AWaits, ARuns }
+@derive(Eq, Ord, Hash, Copy)
+pub enum Law { Start, Finish, Reap }
+
+impl verify.Temporal<Q, Act, Pred, Law> for Turns {
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a { .Start(_) => .Some(Law.Start), .Finish(_) => .Some(Law.Finish), .Kill(_) => .Some(Law.Finish), .Reap(_) => .Some(Law.Reap), _ => .None }
+    }
+    fn law_bit(_m: Self, l: Law) -> u8 { match l { .Start => 0, .Finish => 1, .Reap => 2 } }
+    fn holds(_m: Self, p: Pred, q: Q) -> bool { match p { .AWaits => q.a == Job.Wait, .ARuns => q.a == Job.Run } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Pred>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(verify.Property.LeadsTo { trigger: Pred.AWaits, response: Pred.ARuns })
+        fair.push(verify.Fairness.Weak { law: Law.Start })
+        fair.push(verify.Fairness.Weak { law: Law.Finish })
+        fair.push(verify.Fairness.Weak { law: Law.Reap })
+    }
+}
+
+test "one build at a time, and a waiter always gets its turn" {
+    let sp = verify.spec<Turns, Q, Act>(Turns { reap: true, guard: true })
+    let space = sp.explore(.{ name: "queue", deadlock: true })
+    dbg(space.states_len())
+    sp.liveness(space, .{ name: "queue" })
+}
+
+test "without cleanup, a killed build blocks the queue" {
+    let sp = verify.spec<Turns, Q, Act>(Turns { reap: false, guard: true })
+    let found = sp.try_explore(.{ name: "noreap", deadlock: true })
+    let v = found.verdict.clone()
+    let why = match v { .Violated { detail, .. } => detail.clone(), _ => "" }
+    dbg(why)
+    assert v is .Violated { .. }
+}
+
+test "without the check, two builds run at once" {
+    let sp = verify.spec<Turns, Q, Act>(Turns { reap: true, guard: false })
+    let v = sp.try_explore(.{ name: "noguard" }).verdict
+    assert v is .Violated { .. }
+}
