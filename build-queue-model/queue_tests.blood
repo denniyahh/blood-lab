@@ -1,107 +1,208 @@
 namespace queue
 
-// Three jobs share one build turn. Each job is idle, waiting, running or killed while running.
+// Three jobs share a small number of build turns.
+//
+// A job is idle, waiting in line, running, or has been killed. A killed job
+// leaves something behind until it is swept: `Dead` was killed while running
+// and still holds its turn, `Gone` was killed while waiting and still holds
+// its place in line.
 @derive(Eq, Ord, Hash, Copy)
-pub enum Job { Idle, Wait, Run, Dead }
+pub enum Job { Idle, Wait, Run, Dead, Gone }
+
+/// `ra`, `rb`, `rc` are places in line: 1 is the oldest, 0 is not in line.
+/// `over` counts the builds that started while job a was waiting.
+@derive(Eq, Ord, Hash, Copy)
+pub struct Q { a: Job, b: Job, c: Job, ra: u8, rb: u8, rc: u8, over: u8 }
 
 @derive(Eq, Ord, Hash, Copy)
-pub struct Q { a: Job, b: Job, c: Job, next: u8 }
+pub enum Act { Ask(u8), Start(u8), Finish(u8), Kill(u8), Sweep }
 
-@derive(Eq, Ord, Hash, Copy)
-pub enum Act { Ask(u8), Start(u8), Finish(u8), Kill(u8), Reap(u8) }
-
+/// The rules, each of which a test can switch off.
+/// `sweep`: what a killed job left behind is cleaned up.
+/// `guard`: a build starts only while a turn is free.
+/// `oldest`: only the job at the front of the line may start.
 @derive(Copy)
-pub struct Turns { reap: bool, guard: bool }
+pub struct Turns { sweep: bool, guard: bool, oldest: bool, turns: u8 }
 
+pub fn empty() -> Q { Q { a: .Idle, b: .Idle, c: .Idle, ra: 0, rb: 0, rc: 0, over: 0 } }
 pub fn job(q: Q, i: u8) -> Job { if i == 0 { q.a } else if i == 1 { q.b } else { q.c } }
-pub fn with_job(q: Q, i: u8, j: Job) -> Q {
-    if i == 0 { Q { a: j, b: q.b, c: q.c, next: q.next } }
-    else if i == 1 { Q { a: q.a, b: j, c: q.c, next: q.next } }
-    else { Q { a: q.a, b: q.b, c: j, next: q.next } }
+pub fn place(q: Q, i: u8) -> u8 { if i == 0 { q.ra } else if i == 1 { q.rb } else { q.rc } }
+pub fn put(q: Q, i: u8, j: Job, r: u8) -> Q {
+    if i == 0 { Q { a: j, b: q.b, c: q.c, ra: r, rb: q.rb, rc: q.rc, over: q.over } }
+    else if i == 1 { Q { a: q.a, b: j, c: q.c, ra: q.ra, rb: r, rc: q.rc, over: q.over } }
+    else { Q { a: q.a, b: q.b, c: j, ra: q.ra, rb: q.rb, rc: r, over: q.over } }
 }
+pub fn with_over(q: Q, n: u8) -> Q { Q { a: q.a, b: q.b, c: q.c, ra: q.ra, rb: q.rb, rc: q.rc, over: n } }
+/// Turns taken. A killed build counts until it is swept.
 pub fn busy(q: Q) -> u8 {
     let n: u8 = 0
     for i in 0..3u8 { if job(q, i) == Job.Run || job(q, i) == Job.Dead { n += 1 } }
     n
 }
-/// Round robin: the first waiter at or after `next`.
-pub fn turn(q: Q) -> u8 {
-    for k in 0..3u8 { let i = (q.next + k) % 3; if job(q, i) == Job.Wait { return i } }
-    9
+pub fn in_line(q: Q) -> u8 {
+    let n: u8 = 0
+    for i in 0..3u8 { if place(q, i) > 0 { n += 1 } }
+    n
+}
+pub fn left_over(q: Q) -> bool {
+    for i in 0..3u8 { if job(q, i) == Job.Dead || job(q, i) == Job.Gone { return true } }
+    false
+}
+/// Job `i` leaves the line and becomes `j`. Everyone behind it moves up.
+pub fn leave(q: Q, i: u8, j: Job) -> Q {
+    let r = place(q, i)
+    let out = put(q, i, j, 0)
+    for k in 0..3u8 {
+        if place(out, k) > r { out = put(out, k, job(out, k), place(out, k) - 1) }
+    }
+    out
+}
+
+pub fn next(q: Q, a: Act) -> Q {
+    match a {
+        // A job that asks joins at the back, whatever happened to it before.
+        .Ask(i) => put(q, i, .Wait, in_line(q) + 1)
+        .Start(i) => {
+            let r = leave(q, i, .Run)
+            if i == 0 { with_over(r, 0) }
+            else if q.a == Job.Wait && q.over < 3 { with_over(r, q.over + 1) }
+            else { r }
+        }
+        .Finish(i) => put(q, i, .Idle, 0)
+        .Kill(i) => {
+            let r = if job(q, i) == Job.Run { put(q, i, .Dead, 0) } else { put(q, i, .Gone, place(q, i)) }
+            if i == 0 { with_over(r, 0) } else { r }
+        }
+        // One pass cleans up after every killed job.
+        .Sweep => {
+            let r = q
+            for i in 0..3u8 {
+                if job(r, i) == Job.Dead { r = put(r, i, .Idle, 0) }
+                else if job(r, i) == Job.Gone { r = leave(r, i, .Idle) }
+            }
+            r
+        }
+    }
 }
 
 impl verify.Named<Act> for Turns {
     fn action_name(_m: Self, a: Act) -> str {
-        match a { .Ask(_) => "ask", .Start(_) => "start", .Finish(_) => "finish", .Kill(_) => "kill", .Reap(_) => "reap" }
+        match a { .Ask(_) => "ask", .Start(_) => "start", .Finish(_) => "finish", .Kill(_) => "kill", .Sweep => "sweep" }
     }
 }
 
 impl verify.Model<Q, Act> for Turns {
-    fn init(_m: Self, mut out: Vec<Q>) { out.push(Q { a: .Idle, b: .Idle, c: .Idle, next: 0 }) }
+    fn init(_m: Self, mut out: Vec<Q>) { out.push(empty()) }
     fn actions(m: Self, q: Q, mut out: Vec<Act>) {
         for i in 0..3u8 {
             match job(q, i) {
                 .Idle => out.push(Act.Ask(i))
-                .Wait => if turn(q) == i && (busy(q) == 0 || !m.guard) { out.push(Act.Start(i)) }
+                .Wait => {
+                    out.push(Act.Kill(i))
+                    if (place(q, i) == 1 || !m.oldest) && (busy(q) < m.turns || !m.guard) { out.push(Act.Start(i)) }
+                }
                 .Run => { out.push(Act.Finish(i)); out.push(Act.Kill(i)) }
-                .Dead => if m.reap { out.push(Act.Reap(i)) }
+                _ => {}
             }
         }
+        if m.sweep && left_over(q) { out.push(Act.Sweep) }
     }
-    fn step(_m: Self, q: Q, a: Act) -> Option<Q> {
-        match a {
-            .Ask(i) => .Some(with_job(q, i, .Wait))
-            .Start(i) => {
-                let r = with_job(q, i, .Run)
-                .Some(Q { a: r.a, b: r.b, c: r.c, next: (i + 1) % 3 })
-            }
-            .Finish(i) => .Some(with_job(q, i, .Idle))
-            .Kill(i) => .Some(with_job(q, i, .Dead))
-            .Reap(i) => .Some(with_job(q, i, .Idle))
-        }
-    }
-    fn check(_m: Self, q: Q, mut broken: Vec<verify.FailureId>) {
-        if busy(q) > 1 { broken.push(verify.FailureId.invariant("turn", verify.FailureKind.Custom("two-builds"))) }
+    fn step(_m: Self, q: Q, a: Act) -> Option<Q> { .Some(next(q, a)) }
+    fn check(m: Self, q: Q, mut broken: Vec<verify.FailureId>) {
+        if busy(q) > m.turns { broken.push(verify.FailureId.invariant("turn", verify.FailureKind.Custom("too-many-builds"))) }
+        // Two jobs at most can be ahead of a waiter, and later ones join behind it.
+        if q.over > 2 { broken.push(verify.FailureId.invariant("order", verify.FailureKind.Custom("overtaken"))) }
     }
 }
 
 @derive(Eq, Ord, Hash, Copy)
-pub enum Pred { AWaits, ARuns }
+pub enum Pred { AWaits, ALeftLine }
 @derive(Eq, Ord, Hash, Copy)
-pub enum Law { Start, Finish, Reap }
+pub enum Law { Start, End, Sweep }
 
 impl verify.Temporal<Q, Act, Pred, Law> for Turns {
+    // A build ends by finishing or by being killed. Killing a waiter is no law: it need never happen.
     fn law(_m: Self, a: Act) -> Option<Law> {
-        match a { .Start(_) => .Some(Law.Start), .Finish(_) => .Some(Law.Finish), .Kill(_) => .Some(Law.Finish), .Reap(_) => .Some(Law.Reap), _ => .None }
+        match a { .Start(_) => .Some(Law.Start), .Finish(_) => .Some(Law.End), .Sweep => .Some(Law.Sweep), _ => .None }
     }
-    fn law_bit(_m: Self, l: Law) -> u8 { match l { .Start => 0, .Finish => 1, .Reap => 2 } }
-    fn holds(_m: Self, p: Pred, q: Q) -> bool { match p { .AWaits => q.a == Job.Wait, .ARuns => q.a == Job.Run } }
+    fn law_bit(_m: Self, l: Law) -> u8 { match l { .Start => 0, .End => 1, .Sweep => 2 } }
+    fn holds(_m: Self, p: Pred, q: Q) -> bool { match p { .AWaits => q.a == Job.Wait, .ALeftLine => q.a != Job.Wait } }
     fn properties(_m: Self, mut props: Vec<verify.Property<Pred>>, mut fair: Vec<verify.Fairness<Law>>) {
-        props.push(verify.Property.LeadsTo { trigger: Pred.AWaits, response: Pred.ARuns })
+        // A waiter starts, unless it is killed first.
+        props.push(verify.Property.LeadsTo { trigger: Pred.AWaits, response: Pred.ALeftLine })
         fair.push(verify.Fairness.Weak { law: Law.Start })
-        fair.push(verify.Fairness.Weak { law: Law.Finish })
-        fair.push(verify.Fairness.Weak { law: Law.Reap })
+        fair.push(verify.Fairness.Weak { law: Law.End })
+        fair.push(verify.Fairness.Weak { law: Law.Sweep })
     }
 }
 
-test "one build at a time, and a waiter always gets its turn" {
-    let sp = verify.spec<Turns, Q, Act>(Turns { reap: true, guard: true })
-    let space = sp.explore(.{ name: "queue", deadlock: true })
+pub fn rules(turns: u8) -> Turns { Turns { sweep: true, guard: true, oldest: true, turns: turns } }
+
+test "one turn: one build at a time, oldest first, and a waiter gets its turn" {
+    let sp = verify.spec<Turns, Q, Act>(rules(1))
+    let space = sp.explore(.{ name: "one-turn", deadlock: true })
     dbg(space.states_len())
-    sp.liveness(space, .{ name: "queue" })
+    sp.liveness(space, .{ name: "one-turn" })
 }
 
-test "without cleanup, a killed build blocks the queue" {
-    let sp = verify.spec<Turns, Q, Act>(Turns { reap: false, guard: true })
-    let found = sp.try_explore(.{ name: "noreap", deadlock: true })
-    let v = found.verdict.clone()
+test "two turns: two builds at most, oldest first, and a waiter gets its turn" {
+    let sp = verify.spec<Turns, Q, Act>(rules(2))
+    let space = sp.explore(.{ name: "two-turns", deadlock: true })
+    dbg(space.states_len())
+    sp.liveness(space, .{ name: "two-turns" })
+}
+
+test "a killed build that asks again joins at the back" {
+    let q = empty()
+    q = next(q, Act.Ask(0))
+    q = next(q, Act.Ask(1))
+    q = next(q, Act.Start(0))
+    q = next(q, Act.Ask(2))
+    q = next(q, Act.Kill(0))
+    q = next(q, Act.Sweep)
+    q = next(q, Act.Ask(0))
+    assert place(q, 1) == 1
+    assert place(q, 2) == 2
+    assert place(q, 0) == 3
+}
+
+test "a killed waiter that is swept lets the ones behind move up" {
+    let q = empty()
+    q = next(q, Act.Ask(0))
+    q = next(q, Act.Ask(1))
+    q = next(q, Act.Ask(2))
+    q = next(q, Act.Kill(0))
+    assert place(q, 1) == 2
+    q = next(q, Act.Sweep)
+    assert place(q, 1) == 1
+    assert place(q, 2) == 2
+}
+
+// Controls: each rule switched off must break something.
+
+test "control: without the sweep, killed jobs block the queue" {
+    let m = Turns { sweep: false, guard: true, oldest: true, turns: 1 }
+    let sp = verify.spec<Turns, Q, Act>(m)
+    let v = sp.try_explore(.{ name: "no-sweep", deadlock: true }).verdict.clone()
     let why = match v { .Violated { detail, .. } => detail.clone(), _ => "" }
     dbg(why)
     assert v is .Violated { .. }
 }
 
-test "without the check, two builds run at once" {
-    let sp = verify.spec<Turns, Q, Act>(Turns { reap: true, guard: false })
-    let v = sp.try_explore(.{ name: "noguard" }).verdict
+test "control: without the turn check, two builds run at once" {
+    let m = Turns { sweep: true, guard: false, oldest: true, turns: 1 }
+    let sp = verify.spec<Turns, Q, Act>(m)
+    let v = sp.try_explore(.{ name: "no-guard" }).verdict.clone()
+    let why = match v { .Violated { detail, .. } => detail.clone(), _ => "" }
+    dbg(why)
+    assert v is .Violated { .. }
+}
+
+test "control: without oldest first, a waiter is overtaken again and again" {
+    let m = Turns { sweep: true, guard: true, oldest: false, turns: 1 }
+    let sp = verify.spec<Turns, Q, Act>(m)
+    let v = sp.try_explore(.{ name: "no-order" }).verdict.clone()
+    let why = match v { .Violated { detail, .. } => detail.clone(), _ => "" }
+    dbg(why)
     assert v is .Violated { .. }
 }
